@@ -1,0 +1,417 @@
+# LatticeOS Console — one-shot repo generator
+# Usage:
+#   1) mkdir lattice-os-console && cd lattice-os-console
+#   2) paste + run this whole block
+#   3) npm install
+#   4) cp .env.example .env.local  (add OPENROUTER_API_KEY)
+#   5) npm run dev
+#   6) git init && git add . && git commit -m "init"
+#   7) push to GitHub; deploy on Vercel
+
+set -e
+
+# --- write package.json ---
+cat > package.json <<'JSON'
+{
+  "name": "lattice-os-console",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Minimal dark console UI + OpenRouter-ready proxy API",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "lint": "next lint"
+  },
+  "dependencies": {
+    "next": "14.2.18",
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
+  },
+  "devDependencies": {
+    "autoprefixer": "10.4.20",
+    "postcss": "8.4.49",
+    "tailwindcss": "3.4.15"
+  }
+}
+JSON
+
+# --- configs ---
+cat > next.config.js <<'JS'
+/** @type {import('next').NextConfig} */
+const nextConfig = { reactStrictMode: true };
+module.exports = nextConfig;
+JS
+
+cat > postcss.config.js <<'JS'
+module.exports = {
+  plugins: {
+    tailwindcss: {},
+    autoprefixer: {}
+  }
+};
+JS
+
+cat > tailwind.config.js <<'JS'
+/** @type {import('tailwindcss').Config} */
+module.exports = {
+  content: ["./app/**/*.{js,jsx}"],
+  theme: {
+    extend: {
+      boxShadow: {
+        glass: "0 0 0 1px rgba(255,255,255,0.08), 0 20px 60px rgba(0,0,0,0.55)"
+      }
+    }
+  },
+  plugins: []
+};
+JS
+
+cat > .gitignore <<'TXT'
+node_modules
+.next
+out
+.env
+.env.local
+.env.*.local
+.DS_Store
+TXT
+
+cat > .env.example <<'TXT'
+# OpenRouter
+OPENROUTER_API_KEY=your_key_here
+OPENROUTER_MODEL=openai/gpt-4o-mini
+
+# Optional (recommended by OpenRouter)
+OPENROUTER_SITE_URL=https://your-domain.com
+OPENROUTER_APP_NAME=LatticeOS Console
+TXT
+
+# --- app directory ---
+mkdir -p app/api/chat public
+
+cat > app/globals.css <<'CSS'
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root { color-scheme: dark; }
+html, body { height: 100%; }
+
+body {
+  @apply bg-zinc-950 text-zinc-100 antialiased;
+}
+
+/* subtle grain without images */
+.grain { position: relative; }
+.grain:before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image: radial-gradient(rgba(255,255,255,0.06) 1px, transparent 1px);
+  background-size: 24px 24px;
+  opacity: 0.08;
+  mix-blend-mode: overlay;
+}
+
+/* scrollbar polish */
+*::-webkit-scrollbar { width: 10px; }
+*::-webkit-scrollbar-thumb {
+  background: rgba(255,255,255,0.08);
+  border-radius: 10px;
+}
+*::-webkit-scrollbar-track { background: rgba(255,255,255,0.02); }
+CSS
+
+cat > app/layout.jsx <<'JSX'
+export const metadata = {
+  title: "LatticeOS Console",
+  description: "Minimal dark console UI + OpenRouter-ready proxy"
+};
+
+export default function RootLayout({ children }) {
+  return (
+    <html lang="en">
+      <body className="grain">{children}</body>
+    </html>
+  );
+}
+JSX
+
+cat > app/page.jsx <<'JSX'
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+
+const DEFAULT_SYSTEM = `You are running inside LatticeOS Console.
+Keep responses concise, structured, and operational.
+If the user provides GLYPH8 scripts, interpret them and return:
+(1) Parsed ops
+(2) Proposed Diff (JSON-ish)
+(3) Suggested next-step script (short)
+Never add fluff.`;
+
+function cx(...xs) { return xs.filter(Boolean).join(" "); }
+
+function Badge({ children }) {
+  return (
+    <span className="inline-flex items-center rounded-full px-2 py-0.5 text-xs bg-white/5 border border-white/10 text-zinc-200">
+      {children}
+    </span>
+  );
+}
+
+function Card({ className, children }) {
+  return (
+    <div className={cx("rounded-2xl bg-white/3 border border-white/10 shadow-glass", className)}>
+      {children}
+    </div>
+  );
+}
+
+function MessageBubble({ role, content }) {
+  const isUser = role === "user";
+  return (
+    <div className={cx("flex", isUser ? "justify-end" : "justify-start")}>
+      <div className={cx(
+        "max-w-[92%] whitespace-pre-wrap rounded-2xl px-4 py-3 text-sm leading-relaxed border",
+        isUser
+          ? "bg-white/8 border-white/10 text-zinc-100"
+          : "bg-zinc-900/50 border-white/10 text-zinc-100"
+      )}>
+        {content}
+      </div>
+    </div>
+  );
+}
+
+export default function Page() {
+  const [system, setSystem] = useState(DEFAULT_SYSTEM);
+  const [input, setInput] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [messages, setMessages] = useState([
+    { role: "assistant", content: "Console online. Paste a GLYPH8 script or describe state; I’ll return ops + Diff + next-step." }
+  ]);
+
+  const scrollRef = useRef(null);
+
+  useEffect(() => {
+    if (!scrollRef.current) return;
+    scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+  }, [messages, busy]);
+
+  async function send() {
+    setError("");
+    const text = input.trim();
+    if (!text || busy) return;
+
+    const next = [...messages, { role: "user", content: text }];
+    setMessages(next);
+    setInput("");
+    setBusy(true);
+
+    try {
+      const res = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ system, messages: next })
+      });
+
+      if (!res.ok) {
+        const j = await res.json().catch(() => ({}));
+        throw new Error(j?.error || `HTTP ${res.status}`);
+      }
+
+      const data = await res.json();
+      setMessages([...next, { role: "assistant", content: data?.text || "(empty response)" }]);
+    } catch (e) {
+      setError(e?.message || "Request failed");
+      setMessages(next);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function onKeyDown(e) {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      send();
+    }
+  }
+
+  return (
+    <main className="min-h-screen flex items-center justify-center px-4 py-8">
+      <div className="w-full max-w-5xl">
+        <div className="flex items-center justify-between mb-4">
+          <div className="flex items-center gap-3">
+            <div className="h-10 w-10 rounded-2xl bg-white/5 border border-white/10 grid place-items-center">
+              <span className="text-sm font-semibold tracking-wide">Φ</span>
+            </div>
+            <div>
+              <div className="text-lg font-semibold tracking-tight">LatticeOS Console</div>
+              <div className="text-xs text-zinc-400">Dark minimal UI • GLYPH8-ready • OpenRouter proxy</div>
+            </div>
+          </div>
+          <div className="flex gap-2">
+            <Badge>GLYPH8</Badge>
+            <Badge>i99t</Badge>
+            <Badge>Diff-first</Badge>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+          <Card className="lg:col-span-2 overflow-hidden">
+            <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between">
+              <div className="text-sm text-zinc-300">Session</div>
+              <div className="text-xs text-zinc-500">{busy ? "thinking…" : "ready"}</div>
+            </div>
+
+            <div ref={scrollRef} className="h-[60vh] overflow-auto p-4 space-y-3">
+              {messages.map((m, idx) => (
+                <MessageBubble key={idx} role={m.role} content={m.content} />
+              ))}
+              {busy && (
+                <div className="text-xs text-zinc-500">↳ assistant running…</div>
+              )}
+            </div>
+
+            <div className="p-3 border-t border-white/10">
+              {error && (
+                <div className="mb-2 text-xs text-red-300 bg-red-500/10 border border-red-500/20 rounded-xl px-3 py-2">
+                  {error}
+                </div>
+              )}
+              <div className="flex gap-2">
+                <textarea
+                  className="flex-1 min-h-[44px] max-h-[160px] resize-y rounded-xl bg-zinc-900/50 border border-white/10 px-3 py-2 text-sm outline-none focus:border-white/20"
+                  placeholder="Type a GLYPH8 script (m->u->t->r->i) or describe state…"
+                  value={input}
+                  onChange={(e) => setInput(e.target.value)}
+                  onKeyDown={onKeyDown}
+                />
+                <button
+                  className={cx(
+                    "h-[44px] px-4 rounded-xl text-sm font-medium border",
+                    busy
+                      ? "bg-white/5 border-white/10 text-zinc-500 cursor-not-allowed"
+                      : "bg-white/8 border-white/10 hover:bg-white/10"
+                  )}
+                  disabled={busy}
+                  onClick={send}
+                >
+                  Send
+                </button>
+              </div>
+              <div className="mt-2 text-[11px] text-zinc-500">
+                Enter to send • Shift+Enter for newline
+              </div>
+            </div>
+          </Card>
+
+          <Card className="overflow-hidden">
+            <div className="px-4 py-3 border-b border-white/10">
+              <div className="text-sm text-zinc-300">System Prompt</div>
+              <div className="text-xs text-zinc-500">Edit to tune behavior</div>
+            </div>
+            <div className="p-3">
+              <textarea
+                className="w-full h-[28vh] min-h-[200px] resize-y rounded-xl bg-zinc-900/50 border border-white/10 px-3 py-2 text-xs leading-relaxed outline-none focus:border-white/20"
+                value={system}
+                onChange={(e) => setSystem(e.target.value)}
+              />
+              <div className="mt-3 text-xs text-zinc-400">
+                Tip: keep assistant outputs in a strict format: Parsed Ops → Diff → Next Script.
+              </div>
+              <div className="mt-2 text-[11px] text-zinc-500">
+                API key stays server-side in <span className="text-zinc-300">/api/chat</span>.
+              </div>
+            </div>
+          </Card>
+        </div>
+
+        <div className="mt-4 text-xs text-zinc-500">
+          Deploy: push to GitHub → import into Vercel → set env vars → done.
+        </div>
+      </div>
+    </main>
+  );
+}
+JSX
+
+cat > app/api/chat/route.js <<'JS'
+import { NextResponse } from "next/server";
+
+export const runtime = "nodejs";
+
+function requireEnv(name) {
+  const v = process.env[name];
+  if (!v) throw new Error(`Missing env var: ${name}`);
+  return v;
+}
+
+export async function POST(req) {
+  try {
+    const { system, messages } = await req.json();
+
+    const apiKey = requireEnv("OPENROUTER_API_KEY");
+    const model = process.env.OPENROUTER_MODEL || "openai/gpt-4o-mini";
+    const siteUrl = process.env.OPENROUTER_SITE_URL || "http://localhost:3000";
+    const appName = process.env.OPENROUTER_APP_NAME || "LatticeOS Console";
+
+    if (!Array.isArray(messages)) {
+      return NextResponse.json({ error: "messages must be an array" }, { status: 400 });
+    }
+
+    const payload = {
+      model,
+      messages: [
+        ...(system ? [{ role: "system", content: String(system) }] : []),
+        ...messages.map((m) => ({ role: m.role, content: String(m.content || "") }))
+      ],
+      temperature: 0.3
+    };
+
+    const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "authorization": `Bearer ${apiKey}`,
+        "HTTP-Referer": siteUrl,
+        "X-Title": appName
+      },
+      body: JSON.stringify(payload)
+    });
+
+    const data = await res.json().catch(() => ({}));
+
+    if (!res.ok) {
+      const msg = data?.error?.message || data?.error || `OpenRouter error (${res.status})`;
+      return NextResponse.json({ error: msg }, { status: 500 });
+    }
+
+    const text =
+      data?.choices?.[0]?.message?.content ??
+      data?.choices?.[0]?.text ??
+      "";
+
+    return NextResponse.json({ text });
+  } catch (e) {
+    return NextResponse.json({ error: e?.message || "Server error" }, { status: 500 });
+  }
+}
+JS
+
+cat > README.md <<'MD'
+# LatticeOS Console
+
+Minimal dark UI + OpenRouter-ready `/api/chat` proxy.
+
+## Quickstart
+
+```bash
+npm install
+cp .env.example .env.local
+# set OPENROUTER_API_KEY in .env.local
+npm run dev
